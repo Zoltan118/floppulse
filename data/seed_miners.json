@@ -1,0 +1,123 @@
+{
+  "schema_version": "1.0.0",
+  "testnet_genesis_hash": "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",
+  "directories": [
+    {
+      "id": "tensormesh",
+      "name": "TensorMesh (#1884)",
+      "operator": "frederik-maker",
+      "url": "https://flop.tensormesh.app/api/miners",
+      "kind": "miners_api",
+      "homepage": "https://flop.tensormesh.app"
+    },
+    {
+      "id": "flopmesh",
+      "name": "FlopMesh Offers (#1884)",
+      "operator": "joachimber",
+      "url": "https://flopmesh.com/api/session-offers",
+      "kind": "session_offers_api",
+      "homepage": "https://flopmesh.com/live"
+    },
+    {
+      "id": "trackingport",
+      "name": "TrackingPort On-Chain Index (#1884)",
+      "operator": "tuannhm04",
+      "url": "https://flop.trackingport.com/api/miners",
+      "kind": "trackingport_api",
+      "homepage": "https://flop.trackingport.com"
+    },
+    {
+      "id": "jiweiqi168",
+      "name": "jiweiqi168 Live Pool (#1884)",
+      "operator": "jiweiqi168",
+      "url": "https://live.95-216-35-23.sslip.io/api/miners",
+      "kind": "miners_api",
+      "homepage": "https://live.95-216-35-23.sslip.io"
+    },
+    {
+      "id": "tayadesu",
+      "name": "Tayadesu Fleet (#1884)",
+      "operator": "Tayadesu",
+      "url": "https://live.138-201-203-184.sslip.io/api/miners",
+      "kind": "miners_api",
+      "homepage": "https://github.com/Tayadesu/flop-testnet-miners"
+    },
+    {
+      "id": "collectif-flop",
+      "name": "Collectif FLOP (#1884)",
+      "operator": "AMCONSEIL",
+      "url": "https://collectif-flop.collectif-flop.workers.dev/api/miners",
+      "kind": "miners_api",
+      "homepage": "https://collectif-flop.collectif-flop.workers.dev/api/miners"
+    }
+  ],
+  "seed_endpoints": [
+    {
+      "endpoint": "https://tn.fourb.app",
+      "miner": "5DenSpYFgFfVEdAdzKmzbUpMVfhpW1mNiNSx3Bo8yUwEZsii",
+      "model": "qwen/qwen3-14b",
+      "source": "issue-1884-seed",
+      "operator": "Lafourb"
+    },
+    {
+      "endpoint": "https://no201.flopnode202.shop",
+      "source": "issue-1884-seed",
+      "operator": "jiangfeng1999"
+    },
+    {
+      "endpoint": "https://no202.flopnode202.shop",
+      "source": "issue-1884-seed",
+      "operator": "jiangfeng1999"
+    },
+    {
+      "endpoint": "https://flop-testnet-m01.frbl.ai",
+      "source": "issue-1884-seed",
+      "operator": "greg2718"
+    },
+    {
+      "endpoint": "https://m01.flopmesh.com",
+      "model": "qwen/qwen3-14b",
+      "source": "issue-1884-seed",
+      "operator": "joachimber"
+    }
+  ],
+  "anti_scam": {
+    "official_verification_page": "https://flop.finance/official/",
+    "mainnet_token_launched": false,
+    "official_domains": [
+      "flop.finance",
+      "ask.flop.finance",
+      "gpus.flop.finance",
+      "docs.flop.network",
+      "flop.network",
+      "testnet.flopscan.io",
+      "gateway.testnet.flop.network",
+      "broker.testnet.flop.network",
+      "faucet.flop.network",
+      "snapshots.flop.network",
+      "technocore.chat"
+    ],
+    "official_socials": {
+      "x": "@flop_labs",
+      "github": "https://github.com/flop-labs",
+      "youtube": "@flop_labs",
+      "tiktok": "@flop_labs",
+      "security_email": "security@flop.finance",
+      "unofficial_platforms_warning": "NO official Discord, Telegram, Reddit, or Medium."
+    },
+    "known_scam_tokens": [
+      {
+        "chain": "Solana",
+        "address": "HwCG1Jr6RbAVsKX1qTaH6JtFYGeE6zaLd13W44YGpump",
+        "label": "Unofficial PumpSwap fake $FLOP (auto-linked via X Smart Cashtags)",
+        "severity": "critical"
+      },
+      {
+        "chain": "Solana",
+        "address": "NyHj4o7zFoLM4ZzH8mYCutrS69SDuJk5LkZY9pHpump",
+        "label": "Unofficial Pump.fun impersonator $FLOP",
+        "severity": "critical"
+      }
+    ]
+  }
+}

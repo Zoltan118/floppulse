@@ -1,0 +1,1199 @@
+#!/usr/bin/env python3
+"""FlopPulse periodic telemetry collector & cryptographic miner health prober.
+
+Pure Python 3 standard-library script designed to run every 5 minutes in
+GitHub Actions (or locally) to bypass browser CORS limits on miner endpoints
+and FLOPScan APIs. Outputs a deterministic-schema RFC 8259 JSON snapshot for
+the static FlopPulse GitHub Pages frontend.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import datetime as dt
+import http.client
+import ipaddress
+import json
+import math
+import re
+import secrets
+import shutil
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+USER_AGENT = "FlopPulse-Collector/0.1 (+https://github.com/flop-labs/network)"
+TESTNET_GENESIS_HASH = (
+    "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
+)
+RAW_FLOP_DECIMALS = 10**18
+TESTNET_FLOP_PER_GN = 2e-8
+
+OFFICIAL_ENDPOINTS = {
+    "gateway_models": "https://gateway.testnet.flop.network/v1/models",
+    "faucet_limits": "https://faucet.flop.network/limits",
+    "flopscan_stats": "https://testnet.flopscan.io/api/stats",
+}
+
+# Verified G_n / token constants from FLOP Testnet model registry
+MODEL_GN_PER_TOKEN: dict[str, int] = {
+    "qwen/qwen3-8b": 17,
+    "qwen/qwen3-14b": 30,
+    "qwen/qwen3-1.7b": 4,
+    "qwen/qwen3-4b": 9,
+    "qwen/qwen2.5-7b-instruct": 16,
+    "qwen/qwen2.5-14b-instruct": 30,
+    "qwen/qwen2.5-coder-7b-instruct": 16,
+    "qwen/qwen3-30b-a3b-fp8": 7,
+}
+
+PRECISION_LABELS: dict[int, str] = {
+    0: "FP32",
+    1: "FP16",
+    2: "BF16",
+    3: "FP8",
+    4: "INT8",
+}
+
+HEX_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{64,}$")
+SS58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{46,50}$")
+HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _clean_hex(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower().removeprefix("0x")
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _safe_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_escrow_to_flop(raw_value: Any, *, already_flop: bool = False) -> float | None:
+    """Convert either human FLOP string/number or 18-decimal raw plancks to FLOP."""
+    num = _safe_float(raw_value)
+    if num is None or num < 0:
+        return None
+    if already_flop:
+        return round(num, 6)
+    # Raw plancks on Substrate use 18 decimals; values >= 1e6 are raw units
+    if num >= 1_000_000:
+        return round(num / RAW_FLOP_DECIMALS, 6)
+    return round(num, 6)
+
+
+def normalize_public_https_endpoint(url: Any) -> str | None:
+    """Validate and normalize a public HTTPS miner base URL (SSRF-safe)."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw or len(raw) > 256:
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() != "https":
+        return None
+    if parsed.username or parsed.password or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower().rstrip(".")
+    if host in {
+        "localhost",
+        "localhost.localdomain",
+        "example.com",
+        "example.org",
+        "example.net",
+    } or host.endswith(
+        (
+            ".local",
+            ".internal",
+            ".localhost",
+            ".example",
+            ".example.com",
+            ".example.org",
+            ".example.net",
+            ".invalid",
+            ".test",
+        )
+    ):
+        return None
+    # Reject IP literals that are private, loopback, link-local, or reserved
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            return None
+    except ValueError:
+        if not HOSTNAME_RE.match(host):
+            return None
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and (port <= 0 or port > 65535):
+        return None
+    host_part = f"{host}:{port}" if port and port != 443 else host
+    return f"https://{host_part}"
+
+
+def http_json_request(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Perform a fault-tolerant JSON HTTP request with latency & error capture."""
+    body_bytes = None
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+    }
+    if payload is not None:
+        body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            raw_text = resp.read(2_500_000).decode("utf-8", errors="replace")
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            acao = resp.headers.get("Access-Control-Allow-Origin")
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                return {
+                    "ok": False,
+                    "http_status": status,
+                    "latency_ms": elapsed_ms,
+                    "acao": acao,
+                    "data": None,
+                    "error": f"invalid JSON: {exc}",
+                }
+            return {
+                "ok": 200 <= status < 300,
+                "http_status": status,
+                "latency_ms": elapsed_ms,
+                "acao": acao,
+                "data": parsed,
+                "error": None,
+            }
+    except urllib.error.HTTPError as exc:
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        snippet = ""
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            snippet = exc.read(400).decode("utf-8", errors="replace").strip()
+        return {
+            "ok": False,
+            "http_status": exc.code,
+            "latency_ms": elapsed_ms,
+            "acao": exc.headers.get("Access-Control-Allow-Origin") if exc.headers else None,
+            "data": None,
+            "error": f"HTTP {exc.code}: {snippet[:180]}" if snippet else f"HTTP {exc.code}",
+        }
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+        ssl.SSLError,
+    ) as exc:
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "http_status": None,
+            "latency_ms": elapsed_ms,
+            "acao": None,
+            "data": None,
+            "error": str(exc)[:220],
+        }
+
+
+def parse_gateway_models(payload: Any) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Parse gateway /v1/models into crowding stats and model_hash -> slug lookup."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        return [], {}
+
+    raw_rows: list[dict[str, Any]] = []
+    hash_to_slug: dict[str, str] = {}
+    total_quotes = 0
+
+    for item in payload["data"]:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("id") or "").strip()
+        if not slug:
+            continue
+        xflop = item.get("x-flop") if isinstance(item.get("x-flop"), dict) else {}
+        price_sources = xflop.get("price_sources")
+        miner_count = len(price_sources) if isinstance(price_sources, list) else 0
+        total_quotes += miner_count
+
+        model_hash = _clean_hex(xflop.get("model_hash"))
+        if model_hash:
+            hash_to_slug[model_hash] = slug
+
+        gn_per_tok = MODEL_GN_PER_TOKEN.get(slug)
+        flop_per_1m = round(gn_per_tok * TESTNET_FLOP_PER_GN * 1_000_000, 4) if gn_per_tok else None
+        cap_tpm = _safe_int(xflop.get("capacity_tpm")) or 0
+        precision = str(
+            xflop.get("registry_precision")
+            or PRECISION_LABELS.get(_safe_int(xflop.get("precision")) or -1, "")
+            or ""
+        )
+
+        raw_rows.append(
+            {
+                "id": slug,
+                "name": str(item.get("name") or slug),
+                "registry_model": str(xflop.get("registry_model") or slug),
+                "model_hash": f"0x{model_hash}" if model_hash else None,
+                "precision": precision or "BF16",
+                "quantization": str(xflop.get("quantization") or "").lower() or None,
+                "context_length": _safe_int(item.get("context_length")),
+                "miners": miner_count,
+                "capacity_tpm": cap_tpm,
+                "gn_per_token": gn_per_tok,
+                "flop_per_1m_tokens": flop_per_1m,
+            }
+        )
+
+    for row in raw_rows:
+        share = (row["miners"] / total_quotes * 100.0) if total_quotes > 0 else 0.0
+        row["share_pct"] = round(share, 2)
+        if row["miners"] <= 5:
+            row["crowding_tier"] = "underserved_niche"
+        elif share >= 35.0:
+            row["crowding_tier"] = "severely_crowded"
+        else:
+            row["crowding_tier"] = "moderately_crowded"
+
+    raw_rows.sort(key=lambda r: (-r["miners"], r["id"]))
+    return raw_rows, hash_to_slug
+
+
+def parse_faucet_limits(payload: Any) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    faucet = payload.get("faucet") if isinstance(payload.get("faucet"), dict) else {}
+    daily = faucet.get("dailyCap") if isinstance(faucet.get("dailyCap"), dict) else {}
+    agent = faucet.get("agent") if isinstance(faucet.get("agent"), dict) else {}
+    per_client = faucet.get("perClient") if isinstance(faucet.get("perClient"), dict) else {}
+    sponsor = payload.get("sponsor") if isinstance(payload.get("sponsor"), dict) else {}
+    s_miner = sponsor.get("miner") if isinstance(sponsor.get("miner"), dict) else {}
+    s_miner_cap = s_miner.get("capacity") if isinstance(s_miner.get("capacity"), dict) else {}
+    s_miner_auto = s_miner.get("automatic") if isinstance(s_miner.get("automatic"), dict) else {}
+    s_miner_daily = (
+        s_miner.get("dailyNewSponsorships")
+        if isinstance(s_miner.get("dailyNewSponsorships"), dict)
+        else {}
+    )
+    s_val = sponsor.get("validator") if isinstance(sponsor.get("validator"), dict) else {}
+    s_val_cap = s_val.get("capacity") if isinstance(s_val.get("capacity"), dict) else {}
+
+    limit_flop = _safe_float(daily.get("limitFlop")) or 11_000_000.0
+    used_flop = _safe_float(daily.get("usedFlop")) or 0.0
+    rem_flop = _safe_float(daily.get("remainingFlop"))
+    if rem_flop is None:
+        rem_flop = max(0.0, limit_flop - used_flop)
+    utilization_pct = round((used_flop / limit_flop) * 100.0, 2) if limit_flop > 0 else 0.0
+    refill_cap = _safe_float(agent.get("rolling24HourCapFlop")) or 10.0
+    max_equiv_agents = round(used_flop / refill_cap, 1) if refill_cap > 0 else None
+
+    return {
+        "as_of": payload.get("asOf"),
+        "stale": bool(payload.get("stale", False)),
+        "signing_held": bool(payload.get("signingHeld", False)),
+        "faucet_status": faucet.get("status"),
+        "faucet_funded": faucet.get("funded"),
+        "faucet_balance_flop": _safe_float(faucet.get("balanceFlop")),
+        "daily_limit_flop": limit_flop,
+        "daily_used_flop": used_flop,
+        "daily_remaining_flop": rem_flop,
+        "daily_utilization_pct": utilization_pct,
+        "max_equivalent_full_agents_24h": max_equiv_agents,
+        "pending_grants": _safe_int(faucet.get("pendingGrants")),
+        "agent_initial_grant_flop": _safe_float(agent.get("grantFlop")) or 1.0,
+        "agent_rolling_24h_cap_flop": refill_cap,
+        "agent_rollover_requires_spend": bool(agent.get("rolloverRequiresSpend", True)),
+        "ip_grants_per_day": _safe_int(per_client.get("ipGrantsPerDay")) or 3,
+        "ip_range_grants_per_day": _safe_int(per_client.get("ipRangeGrantsPerDay")) or 20,
+        "miner_sponsor_status": s_miner.get("status"),
+        "miner_sponsor_active": _safe_int(s_miner_cap.get("active")),
+        "miner_sponsor_used": _safe_int(s_miner_cap.get("used")),
+        "miner_sponsor_max": _safe_int(s_miner_cap.get("max")),
+        "miner_sponsor_unbonding": _safe_int(s_miner_cap.get("unbonding")),
+        "miner_sponsor_auto_open": bool(s_miner_auto.get("open", False)),
+        "miner_sponsor_auto_uncalibrated": _safe_int(s_miner_auto.get("uncalibrated")),
+        "miner_sponsor_auto_max": _safe_int(s_miner_auto.get("max")),
+        "miner_sponsor_daily_used": _safe_int(s_miner_daily.get("used")),
+        "miner_sponsor_daily_limit": _safe_int(s_miner_daily.get("limit")),
+        "validator_sponsor_status": s_val.get("status"),
+        "validator_sponsor_used": _safe_int(s_val_cap.get("used")),
+        "validator_sponsor_max": _safe_int(s_val_cap.get("max")),
+    }
+
+
+def parse_flopscan_stats(payload: Any) -> dict[str, Any] | None:
+    if not isinstance(payload, dict) or "latestBlockNumber" not in payload:
+        return None
+    finality = payload.get("finality") if isinstance(payload.get("finality"), dict) else {}
+    consensus = payload.get("consensus") if isinstance(payload.get("consensus"), dict) else {}
+    return {
+        "latest_block": _safe_int(payload.get("latestBlockNumber")),
+        "tps": _safe_float(payload.get("tps")),
+        "avg_block_time_ms": _safe_float(payload.get("avgBlockTime")),
+        "registered_miners": _safe_int(payload.get("registeredMiners")),
+        "active_validators": _safe_int(payload.get("activeValidators")),
+        "active_agents": _safe_int(payload.get("activeAgents")),
+        "active_htlcs": _safe_int(payload.get("activeHTLCs")),
+        "total_htlcs": _safe_int(payload.get("totalHTLCs")),
+        "total_transactions": _safe_int(payload.get("totalTransactions")),
+        "tx_volume_24h": _safe_int(payload.get("txVolume24h")),
+        "total_accounts": _safe_int(payload.get("totalAccounts")),
+        "finality_state": finality.get("state"),
+        "finality_lag_blocks": _safe_int(finality.get("finalizedLag")),
+        "finality_safe_mode": bool(finality.get("safeMode", False)),
+        "consensus_state": consensus.get("state"),
+        "consensus_peers": _safe_int(consensus.get("peers")),
+        "live_stats_age_seconds": _safe_int(payload.get("liveStatsAgeSeconds")),
+    }
+
+
+def ingest_directory_records(
+    directory: dict[str, Any],
+    payload: Any,
+    hash_to_slug: dict[str, str],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Normalize records from heterogeneous community directory schemas.
+
+    Returns:
+      - list of normalized miner endpoint records
+      - dict of on-chain settlement stats keyed by SS58 miner address (from trackingport)
+    """
+    kind = directory.get("kind", "miners_api")
+    source_id = str(directory.get("id") or "community")
+    operator_default = str(directory.get("operator") or source_id)
+    records: list[dict[str, Any]] = []
+    onchain_by_addr: dict[str, dict[str, Any]] = {}
+
+    if not isinstance(payload, (dict, list)):
+        return records, onchain_by_addr
+
+    if kind == "trackingport_api" and isinstance(payload, dict):
+        items = payload.get("miners") if isinstance(payload.get("miners"), list) else []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            addr = str(item.get("address") or "").strip()
+            stats = {
+                "settled_24h": _safe_int(item.get("settled24h")),
+                "opened_24h": _safe_int(item.get("opened24h")),
+                "settled_6h": _safe_int(item.get("settled6h")),
+                "accept_rate_24h": _safe_float(item.get("acceptRate24h")),
+                "done_rate_24h": _safe_float(item.get("doneRate24h")),
+                "success_rate_24h": _safe_float(item.get("successRate24h")),
+                "outcomes_24h": item.get("outcomes24h")
+                if isinstance(item.get("outcomes24h"), dict)
+                else None,
+            }
+            if addr and SS58_RE.match(addr):
+                onchain_by_addr[addr] = stats
+
+            endpoint = normalize_public_https_endpoint(item.get("endpoint"))
+            if not endpoint:
+                continue
+            records.append(
+                {
+                    "endpoint": endpoint,
+                    "miner": addr if SS58_RE.match(addr) else None,
+                    "model": str(item.get("latestModel") or "").strip() or None,
+                    "min_escrow_flop": None,
+                    "max_turns": None,
+                    "max_duration_seconds": None,
+                    "reported_ready": None,
+                    "has_active_offer": False,
+                    "gpu": None,
+                    "operator": None,
+                    "source": source_id,
+                    "onchain": stats,
+                }
+            )
+        return records, onchain_by_addr
+
+    if kind == "session_offers_api":
+        items = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            return records, onchain_by_addr
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            offer = item.get("offer") if isinstance(item.get("offer"), dict) else {}
+            endpoint = normalize_public_https_endpoint(
+                item.get("endpoint") or offer.get("endpoint")
+            )
+            if not endpoint:
+                continue
+            addr = str(offer.get("miner") or item.get("miner") or "").strip()
+            mhash = _clean_hex(offer.get("modelHash") or item.get("modelHash"))
+            model = str(item.get("model") or item.get("modelSlug") or "").strip() or hash_to_slug.get(
+                mhash
+            )
+            min_escrow = parse_escrow_to_flop(offer.get("minEscrow"), already_flop=False)
+            records.append(
+                {
+                    "endpoint": endpoint,
+                    "miner": addr if SS58_RE.match(addr) else None,
+                    "model": model,
+                    "min_escrow_flop": min_escrow,
+                    "max_turns": _safe_int(offer.get("maxTurns")),
+                    "max_duration_seconds": _safe_int(offer.get("maxDuration")),
+                    "reported_ready": True,
+                    "has_active_offer": True,
+                    "gpu": None,
+                    "operator": operator_default,
+                    "source": source_id,
+                    "onchain": None,
+                }
+            )
+        return records, onchain_by_addr
+
+    # Default: miners_api (tensormesh, jiweiqi168, tayadesu, collectif-flop, etc.)
+    if isinstance(payload, dict):
+        items = payload.get("data")
+        if not isinstance(items, list) or not items:
+            items = payload.get("miners")
+    else:
+        items = payload
+    if not isinstance(items, list):
+        return records, onchain_by_addr
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        endpoint = normalize_public_https_endpoint(item.get("endpoint"))
+        if not endpoint:
+            continue
+        addr = str(item.get("miner") or item.get("address") or "").strip()
+        mhash = _clean_hex(item.get("modelHash"))
+        model = str(item.get("model") or "").strip() or hash_to_slug.get(mhash)
+        min_escrow = parse_escrow_to_flop(item.get("minEscrowFlop"), already_flop=True)
+        if min_escrow is None and "minEscrow" in item:
+            min_escrow = parse_escrow_to_flop(item.get("minEscrow"), already_flop=False)
+        ready_val = item.get("ready")
+        if ready_val is None:
+            ready_val = item.get("workerReady")
+        records.append(
+            {
+                "endpoint": endpoint,
+                "miner": addr if SS58_RE.match(addr) else None,
+                "model": model,
+                "min_escrow_flop": min_escrow,
+                "max_turns": _safe_int(item.get("maxTurns")),
+                "max_duration_seconds": _safe_int(item.get("maxDurationSeconds")),
+                "reported_ready": bool(ready_val) if isinstance(ready_val, bool) else None,
+                "has_active_offer": False,
+                "gpu": str(item.get("gpu")).strip() if item.get("gpu") else None,
+                "operator": str(item.get("operator") or operator_default),
+                "source": source_id,
+                "onchain": None,
+            }
+        )
+    return records, onchain_by_addr
+
+
+def merge_miner_candidates(
+    records: list[dict[str, Any]],
+    onchain_by_addr: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deduplicate miner endpoints across directories and enrich with on-chain stats."""
+    by_endpoint: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        ep = rec["endpoint"]
+        if ep not in by_endpoint:
+            by_endpoint[ep] = {
+                "endpoint": ep,
+                "miner": rec.get("miner"),
+                "model": rec.get("model"),
+                "min_escrow_flop": rec.get("min_escrow_flop"),
+                "max_turns": rec.get("max_turns"),
+                "max_duration_seconds": rec.get("max_duration_seconds"),
+                "reported_ready": rec.get("reported_ready"),
+                "has_active_offer": bool(rec.get("has_active_offer", False)),
+                "gpu": rec.get("gpu"),
+                "operator": rec.get("operator"),
+                "sources": [rec["source"]],
+                "onchain": rec.get("onchain"),
+            }
+            continue
+
+        cur = by_endpoint[ep]
+        if rec["source"] not in cur["sources"]:
+            cur["sources"].append(rec["source"])
+        if not cur["miner"] and rec.get("miner"):
+            cur["miner"] = rec["miner"]
+        if not cur["model"] and rec.get("model"):
+            cur["model"] = rec["model"]
+        if rec.get("min_escrow_flop") is not None and (
+            cur["min_escrow_flop"] is None or rec["min_escrow_flop"] < cur["min_escrow_flop"]
+        ):
+            cur["min_escrow_flop"] = rec["min_escrow_flop"]
+        if not cur["max_turns"] and rec.get("max_turns"):
+            cur["max_turns"] = rec["max_turns"]
+        if not cur["max_duration_seconds"] and rec.get("max_duration_seconds"):
+            cur["max_duration_seconds"] = rec["max_duration_seconds"]
+        if cur["reported_ready"] is None and rec.get("reported_ready") is not None:
+            cur["reported_ready"] = rec["reported_ready"]
+        if rec.get("has_active_offer"):
+            cur["has_active_offer"] = True
+        if not cur["gpu"] and rec.get("gpu"):
+            cur["gpu"] = rec["gpu"]
+        if not cur["operator"] and rec.get("operator"):
+            cur["operator"] = rec["operator"]
+        if not cur["onchain"] and rec.get("onchain"):
+            cur["onchain"] = rec["onchain"]
+
+    merged = list(by_endpoint.values())
+    for item in merged:
+        addr = item.get("miner")
+        if addr and not item.get("onchain") and addr in onchain_by_addr:
+            item["onchain"] = onchain_by_addr[addr]
+        item["sources"] = sorted(item["sources"])
+    return merged
+
+
+def probe_miner_info_proof(
+    endpoint: str,
+    *,
+    expected_genesis: str = TESTNET_GENESIS_HASH,
+    timeout: float = 5.5,
+) -> dict[str, Any]:
+    """Actively probe POST /session/info-proof with a fresh 64-char hex challenge."""
+    challenge = secrets.token_hex(32)
+    url = f"{endpoint}/session/info-proof"
+    res = http_json_request(url, method="POST", payload={"challenge": challenge}, timeout=timeout)
+
+    if not res["ok"] or not isinstance(res["data"], dict):
+        return {
+            "probed": True,
+            "verified": False,
+            "ready": False,
+            "http_status": res["http_status"],
+            "latency_ms": res["latency_ms"],
+            "genesis_match": False,
+            "signature_present": False,
+            "model_slug": None,
+            "registry_model": None,
+            "precision": None,
+            "image_version": None,
+            "error": res["error"] or "non-JSON response",
+        }
+
+    data = res["data"]
+    genesis = _clean_hex(data.get("genesis_hash"))
+    genesis_match = genesis == _clean_hex(expected_genesis)
+    sig = str(data.get("signature") or "").strip()
+    sig_present = bool(HEX_RE.match(sig))
+    ready = bool(data.get("ready") is True)
+    mid = data.get("model_identity") if isinstance(data.get("model_identity"), dict) else {}
+    img = data.get("image") if isinstance(data.get("image"), dict) else {}
+    prec_code = _safe_int(mid.get("precision"))
+
+    verified = ready and genesis_match and sig_present
+    return {
+        "probed": True,
+        "verified": verified,
+        "ready": ready,
+        "http_status": res["http_status"],
+        "latency_ms": res["latency_ms"],
+        "genesis_match": genesis_match,
+        "signature_present": sig_present,
+        "model_slug": str(mid.get("requested_slug") or "").strip() or None,
+        "registry_model": str(mid.get("registry_model") or "").strip() or None,
+        "precision": PRECISION_LABELS.get(prec_code, None) if prec_code is not None else None,
+        "image_version": str(img.get("version") or "").strip() or None,
+        "error": None if verified else (
+            "genesis_mismatch"
+            if not genesis_match
+            else ("not_ready" if not ready else "missing_signature")
+        ),
+    }
+
+
+def compute_health_score(miner: dict[str, Any]) -> int:
+    """Compute a 0–100 routing health score combining live proof & 24h on-chain telemetry."""
+    probe = miner.get("probe") or {}
+    if not probe.get("verified"):
+        return 0
+
+    score = 45.0
+    lat = _safe_float(probe.get("latency_ms"))
+    if lat is not None:
+        if lat <= 250:
+            score += 15.0
+        elif lat <= 600:
+            score += 12.0
+        elif lat <= 1200:
+            score += 8.0
+        elif lat <= 2500:
+            score += 4.0
+
+    onchain = miner.get("onchain") or {}
+    sr = _safe_float(onchain.get("success_rate_24h"))
+    settled = _safe_int(onchain.get("settled_24h")) or 0
+    if sr is not None:
+        score += max(0.0, min(1.0, sr)) * 20.0
+    if settled > 0:
+        score += min(10.0, math.log10(1.0 + settled) * 4.0)
+
+    min_escrow = _safe_float(miner.get("min_escrow_flop"))
+    if min_escrow is not None and min_escrow <= 0.9:
+        score += 6.0
+    if miner.get("has_active_offer"):
+        score += 4.0
+
+    return max(0, min(100, round(score)))
+
+
+def build_cli_command(miner: dict[str, Any], *, starter: bool = False) -> str | None:
+    """Construct verified `flop` CLI 0.10.5 direct-session command."""
+    addr = miner.get("miner")
+    ep = miner.get("endpoint")
+    model = miner.get("model")
+    if not addr or not ep or not model:
+        return None
+    min_escrow = _safe_float(miner.get("min_escrow_flop"))
+    if starter:
+        max_flop = 0.9 if (min_escrow is None or min_escrow <= 0.9) else min_escrow
+    else:
+        max_flop = max(0.2, min_escrow) if min_escrow is not None else 0.9
+    max_flop_str = f"{max_flop:.2f}".rstrip("0").rstrip(".")
+    wallet_flag = " --new-wallet" if starter else ""
+    return (
+        f"flop --network testnet session run{wallet_flag} "
+        f"--miner {addr} "
+        f"--endpoint {ep} "
+        f"--model {model} "
+        f"--max-flop {max_flop_str} "
+        f"--max-duration 1200 "
+        f"--via auto "
+        f'--prompt "Summarize Proof of Inference in two concise sentences."'
+    )
+
+
+def _monthly_pv_factor(annual_rate: float, years: float, tranches_per_year: int = 12) -> float:
+    n = max(1, round(years * tranches_per_year))
+    total = sum((1.0 + annual_rate) ** (-k / tranches_per_year) for k in range(1, n + 1))
+    return total / n
+
+
+def build_roi_model_constants() -> dict[str, Any]:
+    """Embed exact protocol & unlock PV constants aligned with flop_roi_model.py."""
+    unlock_specs = {
+        "conservative": {
+            "annual_discount_rate": 0.60,
+            "miner_unlock_years": 2.0,
+            "miner_execution_haircut": 0.45,
+            "agent_spend_years": 1.5,
+            "agent_compute_utility_factor": 0.15,
+            "validator_operational_haircut": 0.25,
+        },
+        "base": {
+            "annual_discount_rate": 0.35,
+            "miner_unlock_years": 1.5,
+            "miner_execution_haircut": 0.25,
+            "agent_spend_years": 1.0,
+            "agent_compute_utility_factor": 0.45,
+            "validator_operational_haircut": 0.15,
+        },
+        "optimistic": {
+            "annual_discount_rate": 0.18,
+            "miner_unlock_years": 1.0,
+            "miner_execution_haircut": 0.10,
+            "agent_spend_years": 0.5,
+            "agent_compute_utility_factor": 0.80,
+            "validator_operational_haircut": 0.05,
+        },
+    }
+
+    unlock_pv: dict[str, dict[str, float]] = {"miner": {}, "agent": {}, "validator": {}}
+    for profile, p in unlock_specs.items():
+        r = p["annual_discount_rate"]
+        m_ann = _monthly_pv_factor(r, p["miner_unlock_years"])
+        a_ann = _monthly_pv_factor(r, p["agent_spend_years"])
+        v_ann = _monthly_pv_factor(r, 10.0)
+        unlock_pv["miner"][profile] = round(
+            0.25 + 0.75 * (1.0 - p["miner_execution_haircut"]) * m_ann, 6
+        )
+        unlock_pv["agent"][profile] = round(
+            (0.25 + 0.75 * p["agent_compute_utility_factor"]) * a_ann, 6
+        )
+        unlock_pv["validator"][profile] = round(
+            (1.0 - p["validator_operational_haircut"]) * v_ann, 6
+        )
+
+    return {
+        "genesis_airdrop_total_flop": 4_400_000_000,
+        "miner_pool_flop": 1_200_000_000,
+        "agent_pool_flop": 1_200_000_000,
+        "validator_pool_flop": 1_200_000_000,
+        "ecosystem_reserve_flop": 800_000_000,
+        "year_10_total_supply_flop": 18_090_000_000,
+        "tge_initial_float_flop": 459_000_000,
+        "faq_reference_price_usd": 0.10,
+        "voucher_start_block": 448_897,
+        "voucher_start_date": "2026-11-30",
+        "default_scoring_days": 84,
+        "testnet_max_days": 90,
+        "network_avg_h100e_per_miner": round(226.02 / 364.0, 6),
+        "go_roi_multiple_threshold": 1.5,
+        "unlock_pv_factors": unlock_pv,
+        "hardware_presets": [
+            {
+                "id": "owned_idle_4090",
+                "label_zh": "自有闲置 NVIDIA >=24GB (4090/A6000 仅电费)",
+                "label_en": "Owned Idle NVIDIA >=24GB (Power Only)",
+                "gpu_hourly_usd": 0.042,
+                "watchdog_hourly_usd": 0.0,
+                "gpu_count": 1,
+                "h100e_weight": 0.35,
+                "testnet_supported": True,
+                "note_zh": "350W @ $0.12/kWh = $1.008/天；Linux + NVIDIA CUDA 立即推荐",
+                "note_en": "350W @ $0.12/kWh = $1.008/day; Linux + NVIDIA CUDA supported",
+            },
+            {
+                "id": "spheron_a6000_live_gn",
+                "label_zh": "Spheron 单卡 A6000 + 值守机 (gpus.flop 实测 0.15x)",
+                "label_en": "Spheron 1x A6000 + Watchdog (Live 0.15 H100e)",
+                "gpu_hourly_usd": 0.5555,
+                "watchdog_hourly_usd": 0.12,
+                "gpu_count": 1,
+                "h100e_weight": 0.15,
+                "testnet_supported": True,
+                "note_zh": "gpus.flop.finance 实测 a6000 gn_weight=0.15；云卡须满足 >=1.5x 安全边际",
+                "note_en": "gpus.flop.finance lists a6000 gn_weight=0.15; wait for >=1.5x margin",
+            },
+            {
+                "id": "spheron_a6000_proxy",
+                "label_zh": "Spheron 单卡 A6000 + 值守机 (0.30x 代理基准)",
+                "label_en": "Spheron 1x A6000 + Watchdog (0.30 H100e Proxy)",
+                "gpu_hourly_usd": 0.5555,
+                "watchdog_hourly_usd": 0.12,
+                "gpu_count": 1,
+                "h100e_weight": 0.30,
+                "testnet_supported": True,
+                "note_zh": "@mycndota 实测成本 $0.5555/hr + $0.12/hr 值守 = $16.212/天",
+                "note_en": "@mycndota measured $0.5555/hr + $0.12/hr watchdog = $16.212/day",
+            },
+            {
+                "id": "mycndota_dual_a6000",
+                "label_zh": "@mycndota 实测双卡栈 (2x A6000 + 值守机)",
+                "label_en": "@mycndota Dual A6000 Stack (2x A6000 + Watchdog)",
+                "gpu_hourly_usd": 0.5555,
+                "watchdog_hourly_usd": 0.12,
+                "gpu_count": 2,
+                "h100e_weight": 0.30,
+                "testnet_supported": True,
+                "note_zh": "实测 m1($0.576) + m2($0.535) + 值守($0.12) = $29.544/天",
+                "note_en": "Measured m1($0.576) + m2($0.535) + watchdog($0.12) = $29.544/day",
+            },
+            {
+                "id": "cloud_h100_monthly",
+                "label_zh": "云端 H100 80GB 包月 (1.00 H100e)",
+                "label_en": "Cloud H100 80GB Monthly (1.00 H100e)",
+                "gpu_hourly_usd": 2.9903,
+                "watchdog_hourly_usd": 0.0,
+                "gpu_count": 1,
+                "h100e_weight": 1.00,
+                "testnet_supported": True,
+                "note_zh": "$71.77/天 ($6,028/84天)，前置现金流压力最大",
+                "note_en": "$71.77/day ($6,028/84d), highest upfront cash burn",
+            },
+            {
+                "id": "cloud_mi300x_blocked",
+                "label_zh": "AMD MI300X (测试网 ROCm 不可运行 — 仅理论参考)",
+                "label_en": "AMD MI300X (Testnet ROCm Blocked — Ref Only)",
+                "gpu_hourly_usd": 1.9903,
+                "watchdog_hourly_usd": 0.0,
+                "gpu_count": 1,
+                "h100e_weight": 1.32,
+                "testnet_supported": False,
+                "note_zh": "官方矿工镜像强制 NVIDIA CUDA，gpus.flop.finance 标注 blocked (#296)",
+                "note_en": "Official miner pack requires NVIDIA CUDA; gpus.flop.finance marks blocked (#296)",
+            },
+        ],
+    }
+
+
+def select_probe_targets(
+    candidates: list[dict[str, Any]],
+    max_probes: int,
+) -> list[dict[str, Any]]:
+    """Prioritize diverse, high-value endpoints when capping probe count."""
+
+    def priority_key(c: dict[str, Any]) -> tuple[int, int, int, int, str]:
+        is_niche = 0 if c.get("model") in {
+            "qwen/qwen3-30b-a3b-fp8",
+            "qwen/qwen2.5-coder-7b-instruct",
+            "qwen/qwen2.5-14b-instruct",
+            "qwen/qwen3-1.7b",
+        } else 1
+        starter = 0 if (
+            c.get("min_escrow_flop") is not None and c["min_escrow_flop"] <= 0.9
+        ) else 1
+        has_offer = 0 if c.get("has_active_offer") else 1
+        onchain = c.get("onchain") or {}
+        settled = -(onchain.get("settled_24h") or 0)
+        return (is_niche, starter, has_offer, settled, c["endpoint"])
+
+    ordered = sorted(candidates, key=priority_key)
+    return ordered[:max_probes]
+
+
+def collect_snapshot(
+    seed_path: Path,
+    *,
+    max_probes: int = 150,
+    probe_workers: int = 20,
+    probe_timeout: float = 5.5,
+    skip_probes: bool = False,
+) -> dict[str, Any]:
+    """Run the full FlopPulse collection & cryptographic verification pipeline."""
+    seed_cfg = json.loads(seed_path.read_text(encoding="utf-8"))
+    genesis_hash = _clean_hex(seed_cfg.get("testnet_genesis_hash") or TESTNET_GENESIS_HASH)
+    directories = seed_cfg.get("directories", [])
+    seed_endpoints = seed_cfg.get("seed_endpoints", [])
+
+    source_health: dict[str, dict[str, Any]] = {}
+
+    # 1. Fetch official endpoints & community directories concurrently
+    fetch_jobs: dict[str, str] = dict(OFFICIAL_ENDPOINTS)
+    for d in directories:
+        fetch_jobs[f"dir:{d['id']}"] = d["url"]
+
+    raw_results: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        future_map = {
+            pool.submit(http_json_request, url, timeout=10.0): key
+            for key, url in fetch_jobs.items()
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            key = future_map[fut]
+            raw_results[key] = fut.result()
+
+    # 2. Parse official endpoints
+    gw_res = raw_results["gateway_models"]
+    models, hash_to_slug = (
+        parse_gateway_models(gw_res["data"]) if gw_res["ok"] else ([], {})
+    )
+    source_health["gateway_models"] = {
+        "url": OFFICIAL_ENDPOINTS["gateway_models"],
+        "status": "ok" if gw_res["ok"] and models else "degraded",
+        "http_status": gw_res["http_status"],
+        "latency_ms": gw_res["latency_ms"],
+        "acao": gw_res["acao"],
+        "item_count": len(models),
+        "error": gw_res["error"],
+    }
+
+    faucet_res = raw_results["faucet_limits"]
+    faucet_summary = parse_faucet_limits(faucet_res["data"]) if faucet_res["ok"] else None
+    source_health["faucet_limits"] = {
+        "url": OFFICIAL_ENDPOINTS["faucet_limits"],
+        "status": "ok" if faucet_summary else "degraded",
+        "http_status": faucet_res["http_status"],
+        "latency_ms": faucet_res["latency_ms"],
+        "acao": faucet_res["acao"],
+        "error": faucet_res["error"],
+    }
+
+    scan_res = raw_results["flopscan_stats"]
+    flopscan_summary = parse_flopscan_stats(scan_res["data"]) if scan_res["ok"] else None
+    source_health["flopscan_stats"] = {
+        "url": OFFICIAL_ENDPOINTS["flopscan_stats"],
+        "status": "ok" if flopscan_summary else "degraded",
+        "http_status": scan_res["http_status"],
+        "latency_ms": scan_res["latency_ms"],
+        "acao": scan_res["acao"],
+        "error": scan_res["error"],
+    }
+
+    # 3. Aggregate community directories + seed endpoints
+    all_records: list[dict[str, Any]] = []
+    onchain_by_addr: dict[str, dict[str, Any]] = {}
+    directory_reports: list[dict[str, Any]] = []
+
+    for d in directories:
+        res = raw_results[f"dir:{d['id']}"]
+        recs, addr_stats = (
+            ingest_directory_records(d, res["data"], hash_to_slug)
+            if res["ok"]
+            else ([], {})
+        )
+        all_records.extend(recs)
+        onchain_by_addr.update(addr_stats)
+        directory_reports.append(
+            {
+                "id": d["id"],
+                "name": d["name"],
+                "operator": d["operator"],
+                "homepage": d.get("homepage"),
+                "status": "ok" if res["ok"] else "error",
+                "http_status": res["http_status"],
+                "latency_ms": res["latency_ms"],
+                "discovered_endpoints": len(recs),
+                "error": res["error"],
+            }
+        )
+
+    for s in seed_endpoints:
+        ep = normalize_public_https_endpoint(s.get("endpoint"))
+        if not ep:
+            continue
+        addr = str(s.get("miner") or "").strip()
+        all_records.append(
+            {
+                "endpoint": ep,
+                "miner": addr if SS58_RE.match(addr) else None,
+                "model": s.get("model"),
+                "min_escrow_flop": None,
+                "max_turns": None,
+                "max_duration_seconds": None,
+                "reported_ready": None,
+                "has_active_offer": False,
+                "gpu": None,
+                "operator": s.get("operator", "issue-1884"),
+                "source": s.get("source", "issue-1884-seed"),
+                "onchain": None,
+            }
+        )
+
+    merged_miners = merge_miner_candidates(all_records, onchain_by_addr)
+
+    # 4. Actively probe endpoints with POST /session/info-proof
+    if not skip_probes and merged_miners:
+        targets = select_probe_targets(merged_miners, max_probes=max_probes)
+        target_eps = {t["endpoint"] for t in targets}
+        probe_results: dict[str, dict[str, Any]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=probe_workers) as pool:
+            fut_map = {
+                pool.submit(
+                    probe_miner_info_proof,
+                    t["endpoint"],
+                    expected_genesis=genesis_hash,
+                    timeout=probe_timeout,
+                ): t["endpoint"]
+                for t in targets
+            }
+            for fut in concurrent.futures.as_completed(fut_map):
+                ep = fut_map[fut]
+                probe_results[ep] = fut.result()
+
+        for m in merged_miners:
+            if m["endpoint"] in target_eps:
+                pr = probe_results[m["endpoint"]]
+                m["probe"] = pr
+                # Authoritative live model from signed info-proof overrides directory hint
+                if pr.get("model_slug"):
+                    m["model"] = pr["model_slug"]
+                if pr.get("precision"):
+                    m["precision"] = pr["precision"]
+                if pr.get("image_version"):
+                    m["image_version"] = pr["image_version"]
+            else:
+                m["probe"] = {
+                    "probed": False,
+                    "verified": False,
+                    "ready": False,
+                    "http_status": None,
+                    "latency_ms": None,
+                    "genesis_match": False,
+                    "signature_present": False,
+                    "error": "not_sampled_in_cap",
+                }
+    else:
+        for m in merged_miners:
+            m["probe"] = {
+                "probed": False,
+                "verified": False,
+                "ready": False,
+                "http_status": None,
+                "latency_ms": None,
+                "genesis_match": False,
+                "signature_present": False,
+                "error": "probes_skipped",
+            }
+
+    # 5. Score, classify starter-safety, attach verified CLI commands, and sort
+    for m in merged_miners:
+        escrow = _safe_float(m.get("min_escrow_flop"))
+        m["starter_safe"] = (
+            True if (escrow is not None and escrow <= 0.9) else (False if escrow is not None else None)
+        )
+        m["health_score"] = compute_health_score(m)
+        m["cli_command"] = build_cli_command(m, starter=False)
+        m["cli_starter_command"] = build_cli_command(m, starter=True)
+
+    merged_miners.sort(
+        key=lambda m: (
+            0 if m["probe"].get("verified") else 1,
+            -m["health_score"],
+            m["probe"].get("latency_ms") if m["probe"].get("latency_ms") is not None else 999999.0,
+            m["endpoint"],
+        )
+    )
+
+    verified_count = sum(1 for m in merged_miners if m["probe"].get("verified"))
+    probed_count = sum(1 for m in merged_miners if m["probe"].get("probed"))
+    starter_ready_count = sum(
+        1 for m in merged_miners if m["probe"].get("verified") and m.get("starter_safe") is True
+    )
+    total_gateway_quotes = sum(row["miners"] for row in models)
+    niche_models = [row["id"] for row in models if row["crowding_tier"] == "underserved_niche"]
+
+    # Model-level verified miner counts
+    verified_by_model: dict[str, int] = {}
+    for m in merged_miners:
+        if m["probe"].get("verified") and m.get("model"):
+            verified_by_model[m["model"]] = verified_by_model.get(m["model"], 0) + 1
+    for row in models:
+        row["verified_direct_miners"] = verified_by_model.get(row["id"], 0)
+
+    return {
+        "schema_version": "1.0.0",
+        "generated_at_utc": utc_now_iso(),
+        "collector": {
+            "name": "FlopPulse-Collector",
+            "version": "0.1.0",
+            "mode": "live_probe" if not skip_probes else "directory_only",
+            "testnet_genesis_hash": f"0x{genesis_hash}",
+        },
+        "source_health": source_health,
+        "directories": directory_reports,
+        "network": {
+            "flopscan": flopscan_summary,
+            "faucet": faucet_summary,
+            "summary": {
+                "total_gateway_model_quotes": total_gateway_quotes,
+                "gateway_models_count": len(models),
+                "niche_models": niche_models,
+                "discovered_direct_miners": len(merged_miners),
+                "probed_direct_miners": probed_count,
+                "verified_ready_miners": verified_count,
+                "starter_safe_verified_miners": starter_ready_count,
+            },
+        },
+        "models": models,
+        "miners": merged_miners,
+        "roi_constants": build_roi_model_constants(),
+        "anti_scam": seed_cfg.get("anti_scam", {}),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Collect live Flop Network telemetry and verify direct miners via POST /session/info-proof."
+    )
+    default_root = Path(__file__).resolve().parent.parent
+    parser.add_argument(
+        "--seed",
+        type=Path,
+        default=default_root / "data" / "seed_miners.json",
+        help="Path to seed_miners.json registry",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=default_root / "data" / "snapshot.json",
+        help="Primary snapshot JSON output path",
+    )
+    parser.add_argument(
+        "--copy-to",
+        type=Path,
+        default=default_root / "docs" / "data" / "snapshot.json",
+        help="Secondary static site snapshot copy path (pass '' to disable)",
+    )
+    parser.add_argument(
+        "--max-probes",
+        type=int,
+        default=150,
+        help="Maximum number of miner endpoints to actively probe via POST /session/info-proof",
+    )
+    parser.add_argument(
+        "--probe-workers",
+        type=int,
+        default=20,
+        help="Concurrent worker threads for probing miners",
+    )
+    parser.add_argument(
+        "--probe-timeout",
+        type=float,
+        default=5.5,
+        help="Per-miner HTTP timeout in seconds",
+    )
+    parser.add_argument(
+        "--skip-probes",
+        action="store_true",
+        help="Skip active POST /session/info-proof probes (directory & official APIs only)",
+    )
+    args = parser.parse_args(argv)
+
+    snapshot = collect_snapshot(
+        args.seed,
+        max_probes=max(1, args.max_probes),
+        probe_workers=max(1, args.probe_workers),
+        probe_timeout=max(1.0, args.probe_timeout),
+        skip_probes=args.skip_probes,
+    )
+
+    serialized = json.dumps(snapshot, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(serialized, encoding="utf-8")
+
+    if args.copy_to and str(args.copy_to) != "":
+        args.copy_to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(args.output, args.copy_to)
+
+    summary = snapshot["network"]["summary"]
+    scan = snapshot["network"]["flopscan"] or {}
+    faucet = snapshot["network"]["faucet"] or {}
+    print(
+        f"[FlopPulse] Snapshot written to {args.output} "
+        f"| block={scan.get('latest_block')} "
+        f"| models={summary['gateway_models_count']} ({summary['total_gateway_model_quotes']} quotes) "
+        f"| miners={summary['verified_ready_miners']}/{summary['probed_direct_miners']} verified "
+        f"(starter-safe={summary['starter_safe_verified_miners']}, discovered={summary['discovered_direct_miners']}) "
+        f"| faucet_24h={faucet.get('daily_utilization_pct')}%"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

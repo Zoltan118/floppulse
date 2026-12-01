@@ -1,0 +1,71 @@
+name: Collect FlopPulse Live Telemetry
+
+on:
+  schedule:
+    # Run every 5 minutes to bypass browser CORS limits on miner info-proof & FLOPScan APIs
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      max_probes:
+        description: "Maximum miner endpoints to probe via POST /session/info-proof"
+        required: false
+        default: "150"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: floppulse-collect-snapshot
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run FlopPulse collector (stdlib only)
+        env:
+          MAX_PROBES: ${{ github.event.inputs.max_probes || '150' }}
+        run: |
+          python3 scripts/collect.py \
+            --seed data/seed_miners.json \
+            --output data/snapshot.json \
+            --copy-to docs/data/snapshot.json \
+            --max-probes "${MAX_PROBES}" \
+            --probe-workers 24 \
+            --probe-timeout 5.0
+
+      - name: Validate generated snapshot JSON
+        run: |
+          python3 -c '
+          import json
+          from pathlib import Path
+          snap = json.loads(Path("docs/data/snapshot.json").read_text(encoding="utf-8"))
+          assert snap["schema_version"] == "1.0.0"
+          assert isinstance(snap["models"], list)
+          assert isinstance(snap["miners"], list)
+          print("Snapshot valid:", snap["generated_at_utc"], "miners=", len(snap["miners"]))
+          '
+
+      - name: Commit & push updated snapshot
+        run: |
+          git config user.name "floppulse-bot"
+          git config user.email "floppulse-bot@users.noreply.github.com"
+          git add data/snapshot.json docs/data/snapshot.json
+          if git diff --cached --quiet; then
+            echo "No snapshot changes to commit."
+            exit 0
+          fi
+          TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          git commit -m "chore(snapshot): refresh FlopPulse telemetry ${TS} [skip ci]"
+          git push
