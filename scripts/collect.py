@@ -29,17 +29,33 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "FlopPulse-Collector/0.1 (+https://github.com/flop-labs/network)"
+USER_AGENT = "FlopPulse-Collector/0.2 (+https://github.com/flop-labs/network)"
 TESTNET_GENESIS_HASH = (
     "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
 )
 RAW_FLOP_DECIMALS = 10**18
+FIXED_U128_SCALE = 10**18
 TESTNET_FLOP_PER_GN = 2e-8
+STARTER_SAFE_MAX_ESCROW_FLOP = 1.0
+
+# Verified Substrate storage key: Twox128("TransactionPayment") + Twox128("NextFeeMultiplier")
+NEXT_FEE_MULTIPLIER_STORAGE_KEY = (
+    "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"
+)
+TESTNET_RPC_URL = "https://testnet.flop.network"
+
+# Runtime 1014047 empirical fee coefficients (issues #2572 / #2972 / Dec 6 telemetry)
+RUNTIME_1014047_MINER_FLOAT_COEFF = 1.3058
+RUNTIME_1014047_OPEN_CHANNEL_COEFF = 0.01107
+RUNTIME_1014047_SETTLE_COEFF = 0.0103
+RUNTIME_1014047_TIMEOUT_COEFF = 0.015
+RUNTIME_1014047_REGISTER_EVIDENCE_CAP_FLOP = 0.012
 
 OFFICIAL_ENDPOINTS = {
     "gateway_models": "https://gateway.testnet.flop.network/v1/models",
     "faucet_limits": "https://faucet.flop.network/limits",
     "flopscan_stats": "https://testnet.flopscan.io/api/stats",
+    "public_broker": "https://broker.testnet.flop.network/v1/models",
 }
 
 # Verified G_n / token constants from FLOP Testnet model registry
@@ -48,6 +64,7 @@ MODEL_GN_PER_TOKEN: dict[str, int] = {
     "qwen/qwen3-14b": 30,
     "qwen/qwen3-1.7b": 4,
     "qwen/qwen3-4b": 9,
+    "qwen/qwen3-32b-fp8": 66,
     "qwen/qwen2.5-7b-instruct": 16,
     "qwen/qwen2.5-14b-instruct": 30,
     "qwen/qwen2.5-coder-7b-instruct": 16,
@@ -387,6 +404,119 @@ def parse_flopscan_stats(payload: Any) -> dict[str, Any] | None:
     }
 
 
+def decode_fixed_u128_le(hex_value: Any) -> float | None:
+    """Decode Substrate little-endian FixedU128 (1e18 scale) storage hex into a float."""
+    if not isinstance(hex_value, str):
+        return None
+    cleaned = hex_value.strip().lower().removeprefix("0x")
+    if len(cleaned) != 32:
+        return None
+    try:
+        raw_bytes = bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    raw_u128 = int.from_bytes(raw_bytes, byteorder="little", signed=False)
+    value = raw_u128 / FIXED_U128_SCALE
+    return value if math.isfinite(value) else None
+
+
+def classify_gas_tier(multiplier: float | None) -> tuple[str, str]:
+    """Classify nextFeeMultiplier into (tier, agent_window) thresholds."""
+    if multiplier is None or not math.isfinite(multiplier):
+        return "unknown", "unknown"
+    if multiplier < 20.0:
+        return "low", "green"
+    if multiplier <= 150.0:
+        return "elevated", "amber"
+    return "congested", "red"
+
+
+def build_gas_radar(
+    rpc_response: dict[str, Any],
+    *,
+    rpc_url: str = TESTNET_RPC_URL,
+) -> dict[str, Any]:
+    """Build gas_radar snapshot block from a state_getStorage JSON-RPC response."""
+    raw_hex: str | None = None
+    error: str | None = rpc_response.get("error")
+    mult: float | None = None
+
+    if rpc_response.get("ok") and isinstance(rpc_response.get("data"), dict):
+        data = rpc_response["data"]
+        if data.get("error"):
+            error = f"RPC error: {str(data['error'])[:180]}"
+        else:
+            result = data.get("result")
+            if isinstance(result, str):
+                raw_hex = result.strip()
+                mult = decode_fixed_u128_le(raw_hex)
+                if mult is None:
+                    error = "invalid FixedU128 storage payload"
+            else:
+                error = "empty state_getStorage result"
+
+    if mult is None:
+        return {
+            "status": "unavailable",
+            "rpc_url": rpc_url,
+            "storage_key": NEXT_FEE_MULTIPLIER_STORAGE_KEY,
+            "raw_hex": raw_hex,
+            "next_fee_multiplier": None,
+            "miner_min_float_flop": None,
+            "est_open_channel_fee_flop": None,
+            "est_settle_fee_flop": None,
+            "est_timeout_fee_flop": None,
+            "register_evidence_actual_cap_flop": RUNTIME_1014047_REGISTER_EVIDENCE_CAP_FLOP,
+            "tier": "unknown",
+            "agent_window": "unknown",
+            "estimate_basis": (
+                "Runtime 1014047 empirical coefficients: "
+                "miner_min_float=1.3058*mult (pre-dispatch withdraw_fee preventing 1010), "
+                "openChannel≈0.01107*mult, settle≈0.0103*mult, timeout≈0.015*mult."
+            ),
+            "latency_ms": rpc_response.get("latency_ms"),
+            "error": error or "RPC unavailable",
+        }
+
+    tier, agent_window = classify_gas_tier(mult)
+    return {
+        "status": "ok",
+        "rpc_url": rpc_url,
+        "storage_key": NEXT_FEE_MULTIPLIER_STORAGE_KEY,
+        "raw_hex": raw_hex,
+        "next_fee_multiplier": round(mult, 4),
+        "miner_min_float_flop": round(RUNTIME_1014047_MINER_FLOAT_COEFF * mult, 2),
+        "est_open_channel_fee_flop": round(RUNTIME_1014047_OPEN_CHANNEL_COEFF * mult, 4),
+        "est_settle_fee_flop": round(RUNTIME_1014047_SETTLE_COEFF * mult, 4),
+        "est_timeout_fee_flop": round(RUNTIME_1014047_TIMEOUT_COEFF * mult, 4),
+        "register_evidence_actual_cap_flop": RUNTIME_1014047_REGISTER_EVIDENCE_CAP_FLOP,
+        "tier": tier,
+        "agent_window": agent_window,
+        "estimate_basis": (
+            "Runtime 1014047 empirical coefficients: "
+            "miner_min_float=1.3058*mult (pre-dispatch withdraw_fee preventing 1010), "
+            "openChannel≈0.01107*mult, settle≈0.0103*mult, timeout≈0.015*mult."
+        ),
+        "latency_ms": rpc_response.get("latency_ms"),
+        "error": None,
+    }
+
+
+def fetch_next_fee_multiplier_rpc(
+    rpc_url: str = TESTNET_RPC_URL,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Query TransactionPayment.NextFeeMultiplier via pure-stdlib JSON-RPC POST."""
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "state_getStorage",
+        "params": [NEXT_FEE_MULTIPLIER_STORAGE_KEY],
+    }
+    return http_json_request(rpc_url, method="POST", payload=payload, timeout=timeout)
+
+
 def ingest_directory_records(
     directory: dict[str, Any],
     payload: Any,
@@ -674,7 +804,7 @@ def compute_health_score(miner: dict[str, Any]) -> int:
         score += min(10.0, math.log10(1.0 + settled) * 4.0)
 
     min_escrow = _safe_float(miner.get("min_escrow_flop"))
-    if min_escrow is not None and min_escrow <= 0.9:
+    if min_escrow is not None and min_escrow <= STARTER_SAFE_MAX_ESCROW_FLOP:
         score += 6.0
     if miner.get("has_active_offer"):
         score += 4.0
@@ -683,7 +813,7 @@ def compute_health_score(miner: dict[str, Any]) -> int:
 
 
 def build_cli_command(miner: dict[str, Any], *, starter: bool = False) -> str | None:
-    """Construct verified `flop` CLI 0.10.5 direct-session command."""
+    """Construct verified `flop` CLI 0.11.0 direct-session command (runtime 1014047)."""
     addr = miner.get("miner")
     ep = miner.get("endpoint")
     model = miner.get("model")
@@ -691,10 +821,27 @@ def build_cli_command(miner: dict[str, Any], *, starter: bool = False) -> str | 
         return None
     min_escrow = _safe_float(miner.get("min_escrow_flop"))
     if starter:
-        max_flop = 0.9 if (min_escrow is None or min_escrow <= 0.9) else min_escrow
+        if min_escrow is None:
+            max_flop = 0.9
+        elif min_escrow <= STARTER_SAFE_MAX_ESCROW_FLOP:
+            max_flop = max(0.5, min_escrow)
+        else:
+            max_flop = min_escrow
     else:
         max_flop = max(0.2, min_escrow) if min_escrow is not None else 0.9
     max_flop_str = f"{max_flop:.2f}".rstrip("0").rstrip(".")
+
+    has_offer = bool(miner.get("has_active_offer"))
+    probe = miner.get("probe")
+    is_verified = True if not isinstance(probe, dict) else bool(probe.get("verified"))
+    via_mode = "offer" if (has_offer and is_verified) else "auto"
+
+    offer_dur = _safe_int(miner.get("max_duration_seconds"))
+    if has_offer and offer_dur is not None and 0 < offer_dur <= 600:
+        max_duration = offer_dur
+    else:
+        max_duration = 1200
+
     wallet_flag = " --new-wallet" if starter else ""
     return (
         f"flop --network testnet session run{wallet_flag} "
@@ -702,8 +849,8 @@ def build_cli_command(miner: dict[str, Any], *, starter: bool = False) -> str | 
         f"--endpoint {ep} "
         f"--model {model} "
         f"--max-flop {max_flop_str} "
-        f"--max-duration 1200 "
-        f"--via auto "
+        f"--max-duration {max_duration} "
+        f"--via {via_mode} "
         f'--prompt "Summarize Proof of Inference in two concise sentences."'
     )
 
@@ -770,23 +917,36 @@ def build_roi_model_constants() -> dict[str, Any]:
         "faq_reference_price_usd": 0.10,
         "voucher_start_block": 448_897,
         "voucher_start_date": "2026-11-30",
-        "default_scoring_days": 84,
+        "campaign_expires_utc": "2027-02-28T06:51:00Z",
+        "default_scoring_days": 90,
         "testnet_max_days": 90,
         "network_avg_h100e_per_miner": round(226.02 / 364.0, 6),
         "go_roi_multiple_threshold": 1.5,
         "unlock_pv_factors": unlock_pv,
         "hardware_presets": [
             {
+                "id": "cloud_a4000_16gb",
+                "label_zh": "云端 1x A4000 16GB ($0.17/hr, qwen3-1.7b, 0.15 H100e)",
+                "label_en": "Cloud 1x A4000 16GB ($0.17/hr, qwen3-1.7b, 0.15 H100e)",
+                "gpu_hourly_usd": 0.17,
+                "watchdog_hourly_usd": 0.0,
+                "gpu_count": 1,
+                "h100e_weight": 0.15,
+                "testnet_supported": True,
+                "note_zh": "@mycndota 12/6 实战基准：$4.08/天（较 A6000 降本 69%），16GB VRAM 可跑 qwen3-1.7b；冷启动仍受自动赞助满额与 1014047 浮存约束",
+                "note_en": "@mycndota Dec 6 field benchmark: $4.08/day (-69% cash burn vs A6000) running qwen3-1.7b on 16GB VRAM; cold-start still faces sponsor cap & 1014047 float",
+            },
+            {
                 "id": "owned_idle_4090",
-                "label_zh": "自有闲置 NVIDIA >=24GB (4090/A6000 仅电费)",
-                "label_en": "Owned Idle NVIDIA >=24GB (Power Only)",
+                "label_zh": "自有闲置 >=16GB NVIDIA Linux (仅电费)",
+                "label_en": "Owned Idle >=16GB NVIDIA Linux (Power Only)",
                 "gpu_hourly_usd": 0.042,
                 "watchdog_hourly_usd": 0.0,
                 "gpu_count": 1,
                 "h100e_weight": 0.35,
                 "testnet_supported": True,
-                "note_zh": "350W @ $0.12/kWh = $1.008/天；Linux + NVIDIA CUDA 立即推荐",
-                "note_en": "350W @ $0.12/kWh = $1.008/day; Linux + NVIDIA CUDA supported",
+                "note_zh": "350W @ $0.12/kWh = $1.008/天；12/6 实证 qwen3-1.7b 可下探至 >=16GB NVIDIA Linux",
+                "note_en": "350W @ $0.12/kWh = $1.008/day; Dec 6 benchmark confirms qwen3-1.7b runs on >=16GB NVIDIA Linux",
             },
             {
                 "id": "spheron_a6000_live_gn",
@@ -866,7 +1026,8 @@ def select_probe_targets(
             "qwen/qwen3-1.7b",
         } else 1
         starter = 0 if (
-            c.get("min_escrow_flop") is not None and c["min_escrow_flop"] <= 0.9
+            c.get("min_escrow_flop") is not None
+            and c["min_escrow_flop"] <= STARTER_SAFE_MAX_ESCROW_FLOP
         ) else 1
         has_offer = 0 if c.get("has_active_offer") else 1
         onchain = c.get("onchain") or {}
@@ -893,22 +1054,24 @@ def collect_snapshot(
 
     source_health: dict[str, dict[str, Any]] = {}
 
-    # 1. Fetch official endpoints & community directories concurrently
+    # 1. Fetch official endpoints, RPC nextFeeMultiplier, & community directories concurrently
     fetch_jobs: dict[str, str] = dict(OFFICIAL_ENDPOINTS)
     for d in directories:
         fetch_jobs[f"dir:{d['id']}"] = d["url"]
 
     raw_results: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=14) as pool:
         future_map = {
             pool.submit(http_json_request, url, timeout=10.0): key
             for key, url in fetch_jobs.items()
         }
+        rpc_fut = pool.submit(fetch_next_fee_multiplier_rpc, TESTNET_RPC_URL, timeout=10.0)
+        future_map[rpc_fut] = "rpc:next_fee_multiplier"
         for fut in concurrent.futures.as_completed(future_map):
             key = future_map[fut]
             raw_results[key] = fut.result()
 
-    # 2. Parse official endpoints
+    # 2. Parse official endpoints & gas radar
     gw_res = raw_results["gateway_models"]
     models, hash_to_slug = (
         parse_gateway_models(gw_res["data"]) if gw_res["ok"] else ([], {})
@@ -943,6 +1106,39 @@ def collect_snapshot(
         "latency_ms": scan_res["latency_ms"],
         "acao": scan_res["acao"],
         "error": scan_res["error"],
+    }
+
+    broker_res = raw_results["public_broker"]
+    broker_models = (
+        broker_res["data"].get("data")
+        if broker_res["ok"] and isinstance(broker_res["data"], dict)
+        else None
+    )
+    broker_ok = isinstance(broker_models, list) and len(broker_models) > 0
+    source_health["public_broker"] = {
+        "url": OFFICIAL_ENDPOINTS["public_broker"],
+        "status": "ok" if broker_ok else "degraded",
+        "http_status": broker_res["http_status"],
+        "latency_ms": broker_res["latency_ms"],
+        "acao": broker_res["acao"],
+        "item_count": len(broker_models) if isinstance(broker_models, list) else 0,
+        "vouchers_earned": 0,
+        "advisory": (
+            "Free public broker calls earn 0 Agent Vouchers; "
+            "API keygen has experienced #2976 (client_address_unknown) outages."
+        ),
+        "error": broker_res["error"],
+    }
+
+    rpc_res = raw_results["rpc:next_fee_multiplier"]
+    gas_radar = build_gas_radar(rpc_res, rpc_url=TESTNET_RPC_URL)
+    source_health["rpc_fee_multiplier"] = {
+        "url": TESTNET_RPC_URL,
+        "status": "ok" if gas_radar["status"] == "ok" else "degraded",
+        "http_status": rpc_res["http_status"],
+        "latency_ms": rpc_res["latency_ms"],
+        "acao": rpc_res["acao"],
+        "error": gas_radar["error"],
     }
 
     # 3. Aggregate community directories + seed endpoints
@@ -1051,11 +1247,13 @@ def collect_snapshot(
                 "error": "probes_skipped",
             }
 
-    # 5. Score, classify starter-safety, attach verified CLI commands, and sort
+    # 5. Score, classify starter-safety (<= 1.0 FLOP), attach verified CLI commands, and sort
     for m in merged_miners:
         escrow = _safe_float(m.get("min_escrow_flop"))
         m["starter_safe"] = (
-            True if (escrow is not None and escrow <= 0.9) else (False if escrow is not None else None)
+            True
+            if (escrow is not None and escrow <= STARTER_SAFE_MAX_ESCROW_FLOP)
+            else (False if escrow is not None else None)
         )
         m["health_score"] = compute_health_score(m)
         m["cli_command"] = build_cli_command(m, starter=False)
@@ -1075,6 +1273,9 @@ def collect_snapshot(
     starter_ready_count = sum(
         1 for m in merged_miners if m["probe"].get("verified") and m.get("starter_safe") is True
     )
+    active_offer_ready_count = sum(
+        1 for m in merged_miners if m["probe"].get("verified") and m.get("has_active_offer")
+    )
     total_gateway_quotes = sum(row["miners"] for row in models)
     niche_models = [row["id"] for row in models if row["crowding_tier"] == "underserved_niche"]
 
@@ -1091,10 +1292,11 @@ def collect_snapshot(
         "generated_at_utc": utc_now_iso(),
         "collector": {
             "name": "FlopPulse-Collector",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "mode": "live_probe" if not skip_probes else "directory_only",
             "testnet_genesis_hash": f"0x{genesis_hash}",
         },
+        "gas_radar": gas_radar,
         "source_health": source_health,
         "directories": directory_reports,
         "network": {
@@ -1108,6 +1310,7 @@ def collect_snapshot(
                 "probed_direct_miners": probed_count,
                 "verified_ready_miners": verified_count,
                 "starter_safe_verified_miners": starter_ready_count,
+                "active_offer_verified_miners": active_offer_ready_count,
             },
         },
         "models": models,
@@ -1184,12 +1387,17 @@ def main(argv: list[str] | None = None) -> int:
     summary = snapshot["network"]["summary"]
     scan = snapshot["network"]["flopscan"] or {}
     faucet = snapshot["network"]["faucet"] or {}
+    gas = snapshot.get("gas_radar") or {}
+    broker = snapshot.get("source_health", {}).get("public_broker") or {}
     print(
         f"[FlopPulse] Snapshot written to {args.output} "
         f"| block={scan.get('latest_block')} "
+        f"| gas_mult={gas.get('next_fee_multiplier')} ({gas.get('tier')}, float={gas.get('miner_min_float_flop')} FLOP) "
+        f"| broker={broker.get('status')} "
         f"| models={summary['gateway_models_count']} ({summary['total_gateway_model_quotes']} quotes) "
         f"| miners={summary['verified_ready_miners']}/{summary['probed_direct_miners']} verified "
-        f"(starter-safe={summary['starter_safe_verified_miners']}, discovered={summary['discovered_direct_miners']}) "
+        f"(offer={summary['active_offer_verified_miners']}, starter-safe={summary['starter_safe_verified_miners']}, "
+        f"discovered={summary['discovered_direct_miners']}) "
         f"| faucet_24h={faucet.get('daily_utilization_pct')}%"
     )
     return 0

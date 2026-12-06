@@ -235,10 +235,125 @@ class TestCryptographicProber(unittest.TestCase):
             self.assertEqual(res["http_status"], 401)
 
 
+class TestGasRadarAndCliUpgrade(unittest.TestCase):
+    def test_decode_fixed_u128_le_and_tiers(self) -> None:
+        # Live Dec 6 Testnet TransactionPayment.NextFeeMultiplier sample (~420.7363x)
+        live_hex = "0x107c4830a2bbe3ce1600000000000000"
+        val = collect.decode_fixed_u128_le(live_hex)
+        self.assertIsNotNone(val)
+        assert val is not None
+        self.assertAlmostEqual(val, 420.736335, places=4)
+        self.assertEqual(collect.classify_gas_tier(val), ("congested", "red"))
+
+        # Low (<20): exactly 10.0 * 1e18 in little-endian u128
+        low_hex = "0x" + (10 * 10**18).to_bytes(16, "little").hex()
+        low_val = collect.decode_fixed_u128_le(low_hex)
+        self.assertAlmostEqual(low_val or 0.0, 10.0, places=6)
+        self.assertEqual(collect.classify_gas_tier(low_val), ("low", "green"))
+
+        # Elevated (20..150): 75.5 * 1e18
+        elev_hex = "0x" + int(75.5 * 10**18).to_bytes(16, "little").hex()
+        elev_val = collect.decode_fixed_u128_le(elev_hex)
+        self.assertAlmostEqual(elev_val or 0.0, 75.5, places=6)
+        self.assertEqual(collect.classify_gas_tier(elev_val), ("elevated", "amber"))
+
+        # Invalid inputs return None safely
+        for bad in (None, "", "0x1234", "not-hex", "0x" + "zz" * 16):
+            with self.subTest(bad=bad):
+                self.assertIsNone(collect.decode_fixed_u128_le(bad))
+        self.assertEqual(collect.classify_gas_tier(None), ("unknown", "unknown"))
+
+    def test_build_gas_radar_ok_and_fallback(self) -> None:
+        # 100.0x multiplier
+        hex_100 = "0x" + (100 * 10**18).to_bytes(16, "little").hex()
+        ok_rpc = {
+            "ok": True,
+            "http_status": 200,
+            "latency_ms": 42.5,
+            "data": {"jsonrpc": "2.0", "id": 1, "result": hex_100},
+            "error": None,
+        }
+        radar = collect.build_gas_radar(ok_rpc)
+        self.assertEqual(radar["status"], "ok")
+        self.assertAlmostEqual(radar["next_fee_multiplier"], 100.0, places=4)
+        self.assertAlmostEqual(radar["miner_min_float_flop"], round(1.3058 * 100.0, 2), places=2)
+        self.assertAlmostEqual(radar["est_open_channel_fee_flop"], round(0.01107 * 100.0, 4), places=4)
+        self.assertAlmostEqual(radar["est_settle_fee_flop"], round(0.0103 * 100.0, 4), places=4)
+        self.assertEqual(radar["tier"], "elevated")
+        self.assertEqual(radar["agent_window"], "amber")
+        self.assertIsNone(radar["error"])
+
+        # Graceful fallback on timeout / network error
+        err_rpc = {
+            "ok": False,
+            "http_status": None,
+            "latency_ms": 10002.0,
+            "data": None,
+            "error": "timed out",
+        }
+        fallback = collect.build_gas_radar(err_rpc)
+        self.assertEqual(fallback["status"], "unavailable")
+        self.assertIsNone(fallback["next_fee_multiplier"])
+        self.assertIsNone(fallback["miner_min_float_flop"])
+        self.assertEqual(fallback["tier"], "unknown")
+        self.assertEqual(fallback["agent_window"], "unknown")
+        self.assertEqual(fallback["error"], "timed out")
+
+    def test_build_cli_command_via_offer_duration_and_starter(self) -> None:
+        addr = "5FehSFGBK2de1eH6mg9my5TEoPTtw4pFKtPmjZ4BUp3V2XgG"
+        offer_miner = {
+            "miner": addr,
+            "endpoint": "https://miner-01.technocore-lab.com",
+            "model": "qwen/qwen3-14b",
+            "min_escrow_flop": 2.5,
+            "has_active_offer": True,
+            "max_duration_seconds": 300,
+            "probe": {"verified": True},
+        }
+        cmd = collect.build_cli_command(offer_miner, starter=False)
+        self.assertIsNotNone(cmd)
+        assert cmd is not None
+        self.assertIn("--via offer", cmd)
+        self.assertIn("--max-duration 300", cmd)
+        self.assertIn("--max-flop 2.5", cmd)
+
+        # Offer with max_duration_seconds == 600 is respected; > 600 uses 1200
+        offer_600 = dict(offer_miner, max_duration_seconds=600)
+        self.assertIn("--max-duration 600", collect.build_cli_command(offer_600) or "")
+        offer_3600 = dict(offer_miner, max_duration_seconds=3600)
+        self.assertIn("--max-duration 1200", collect.build_cli_command(offer_3600) or "")
+
+        # Unverified or non-offer miner falls back to --via auto and --max-duration 1200
+        no_offer = dict(offer_miner, has_active_offer=False, max_duration_seconds=300)
+        cmd_auto = collect.build_cli_command(no_offer) or ""
+        self.assertIn("--via auto", cmd_auto)
+        self.assertIn("--max-duration 1200", cmd_auto)
+
+        unverified_offer = dict(offer_miner, probe={"verified": False})
+        self.assertIn("--via auto", collect.build_cli_command(unverified_offer) or "")
+
+        # Starter-safe <= 1.0 FLOP miner keeps min_escrow >= 0.5 and --new-wallet
+        starter_miner = {
+            "miner": addr,
+            "endpoint": "https://miner4.validotgo.com",
+            "model": "qwen/qwen3-14b",
+            "min_escrow_flop": 0.5,
+            "has_active_offer": True,
+            "max_duration_seconds": 600,
+            "probe": {"verified": True},
+        }
+        cmd_starter = collect.build_cli_command(starter_miner, starter=True) or ""
+        self.assertIn("--new-wallet", cmd_starter)
+        self.assertIn("--max-flop 0.5", cmd_starter)
+        self.assertIn("--via offer", cmd_starter)
+        self.assertIn("--max-duration 600", cmd_starter)
+
+
 class TestRoiParityAndDeliverables(unittest.TestCase):
     def test_unlock_pv_exact_parity_with_flop_roi_model(self) -> None:
         expected = flop_roi_model.compute_all_unlock_pv_factors()
-        actual = collect.build_roi_model_constants()["unlock_pv_factors"]
+        roi_consts = collect.build_roi_model_constants()
+        actual = roi_consts["unlock_pv_factors"]
         for cohort in ("miner", "agent", "validator"):
             for profile in ("conservative", "base", "optimistic"):
                 with self.subTest(cohort=cohort, profile=profile):
@@ -248,9 +363,15 @@ class TestRoiParityAndDeliverables(unittest.TestCase):
                         places=6,
                     )
 
-        presets = {
-            p["id"]: p for p in collect.build_roi_model_constants()["hardware_presets"]
-        }
+        self.assertEqual(roi_consts["default_scoring_days"], 90)
+        self.assertEqual(roi_consts["campaign_expires_utc"], "2027-02-28T06:51:00Z")
+
+        presets = {p["id"]: p for p in roi_consts["hardware_presets"]}
+        self.assertIn("cloud_a4000_16gb", presets)
+        self.assertAlmostEqual(presets["cloud_a4000_16gb"]["gpu_hourly_usd"], 0.17)
+        self.assertAlmostEqual(presets["cloud_a4000_16gb"]["h100e_weight"], 0.15)
+        self.assertTrue(presets["cloud_a4000_16gb"]["testnet_supported"])
+        self.assertIn(">=16GB NVIDIA Linux", presets["owned_idle_4090"]["label_en"])
         self.assertFalse(presets["cloud_mi300x_blocked"]["testnet_supported"])
         self.assertTrue(presets["spheron_a6000_live_gn"]["testnet_supported"])
         self.assertAlmostEqual(presets["spheron_a6000_live_gn"]["h100e_weight"], 0.15)
@@ -266,8 +387,28 @@ class TestRoiParityAndDeliverables(unittest.TestCase):
         self.assertEqual(raw_primary, raw_docs, "docs/data/snapshot.json must match data/snapshot.json")
 
         snap = json.loads(raw_primary, parse_constant=_reject_json_constant)
-        for key in ("schema_version", "generated_at_utc", "source_health", "directories", "network", "models", "miners", "roi_constants", "anti_scam"):
+        for key in (
+            "schema_version",
+            "generated_at_utc",
+            "collector",
+            "gas_radar",
+            "source_health",
+            "directories",
+            "network",
+            "models",
+            "miners",
+            "roi_constants",
+            "anti_scam",
+        ):
             self.assertIn(key, snap)
+        self.assertEqual(snap["schema_version"], "1.0.0")
+        self.assertEqual(snap["collector"]["version"], "0.2.0")
+        self.assertIn("public_broker", snap["source_health"])
+        self.assertEqual(snap["source_health"]["public_broker"]["vouchers_earned"], 0)
+        self.assertIn("rpc_fee_multiplier", snap["source_health"])
+        self.assertIn("tier", snap["gas_radar"])
+        self.assertIn("miner_min_float_flop", snap["gas_radar"])
+        self.assertIn("active_offer_verified_miners", snap["network"]["summary"])
         self.assertGreaterEqual(len(snap["models"]), 1)
         self.assertGreaterEqual(len(snap["miners"]), 1)
 
@@ -288,7 +429,37 @@ class TestRoiParityAndDeliverables(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
 
         html_text = index_html.read_text(encoding="utf-8")
+        js_text = app_js.read_text(encoding="utf-8")
         self.assertEqual(html_text.count("<h1"), 1, "index.html must contain exactly one <h1>")
+
+        # v0.2 frontend markers: gas radar, broker health, offer/starter chips, forceAck tip, phishing guard
+        for marker in (
+            'id="gas-radar"',
+            'id="gas-mult-val"',
+            'id="gas-float-val"',
+            'id="broker-status-badge"',
+            'id="filter-offer-only"',
+            'id="filter-starter-only"',
+            'id="count-offer"',
+            'id="count-starter"',
+            'id="miner-forceack-tip"',
+            'id="phishing-list"',
+            "2027-02-28 06:51 UTC",
+            "1.3058",
+        ):
+            with self.subTest(html_marker=marker):
+                self.assertIn(marker, html_text)
+
+        for js_marker in (
+            "renderGasRadar",
+            "seedLiveCountsIntoCalculators",
+            "cloud_a4000_16gb",
+            "--via ${viaMode}",
+            "phishing_advisories",
+            "forceAck",
+        ):
+            with self.subTest(js_marker=js_marker):
+                self.assertIn(js_marker, js_text)
 
         # Privacy check: zero secrets/private keys/cookies across all project text files
         pem_marker = "BEGIN [A-Z ]*" + "PRI" + "VATE KEY"

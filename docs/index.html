@@ -6,7 +6,7 @@
   <title>FlopPulse — FLOP Testnet 聚合签名探活路由、模型拥挤度与 ROI 门控面板</title>
   <meta
     name="description"
-    content="FlopPulse aggregates FLOP Testnet community miner directories (#1884), verifies live endpoints via cryptographic POST /session/info-proof, tracks 8-model crowding, and runs unlock-adjusted GPU ROI & Agent pool simulations."
+    content="FlopPulse v0.2 aggregates FLOP Testnet community miner directories (#1884), monitors runtime 1014047 nextFeeMultiplier & miner float red lines, verifies live endpoints via POST /session/info-proof, tracks model crowding, and runs unlock-adjusted GPU ROI & Agent pool simulations."
   />
   <link
     rel="icon"
@@ -28,7 +28,7 @@
       <div class="scam-ribbon-text">
         <span class="scam-tag" data-i18n="scamTag">防骗红线</span>
         <span data-i18n="scamBannerText">
-          当前无主网 $FLOP 代币、无官方 Discord/TG/Reddit；严防 Solana 假币 HwCG1Jr...pump 与 NyHj4o7...pump；持有测试币得 0 分。
+          无主网 $FLOP 代币、无官方 Discord/TG/Reddit；严防 Solana 假币 HwCG1Jr...pump / NyHj4o7...pump，并严禁向任何第三方派单/代理钓鱼站提交矿工私钥！
         </span>
       </div>
       <a href="#security" class="scam-ribbon-btn" data-i18n="scamCheckBtn">核验域名 / 合约</a>
@@ -47,6 +47,7 @@
       </div>
 
       <nav class="header-nav" aria-label="Primary sections">
+        <a href="#gas-radar" data-i18n="navGas">Gas 冲击雷达</a>
         <a href="#router" data-i18n="navRouter">矿工探活路由</a>
         <a href="#crowding" data-i18n="navCrowding">模型拥挤度</a>
         <a href="#roi" data-i18n="navRoi">ROI 门控计算器</a>
@@ -73,7 +74,7 @@
       <div>
         <h1 data-i18n="heroTitle">FLOP Testnet 聚合观测与健康路由指挥台</h1>
         <p class="masthead-lead" data-i18n="heroLead">
-          聚合 GitHub #1884 多源社区矿工目录，通过 POST /session/info-proof 密码学签名探活与 24h 链上结算率交叉评分；内置 8 模型蓝海雷达与 @mycndota 风格解锁折现 ROI 门控引擎。
+          v0.2 实时追踪 runtime 1014047 链上 nextFeeMultiplier 与矿工浮存红线，聚合 GitHub #1884 社区目录并通过 POST /session/info-proof 验签与 --via offer 路由，内置全网模型蓝海雷达与 A4000/A6000 解锁折现 ROI 门控引擎。
         </p>
       </div>
       <div class="masthead-meta">
@@ -117,9 +118,52 @@
       </article>
       <article class="kpi-card">
         <div class="kpi-label" data-i18n="kpiWindow">Voucher 计分窗口</div>
-        <div class="kpi-value" id="kpi-window">84d</div>
-        <div class="kpi-sub" id="kpi-window-sub" data-i18n="kpiWindowSub">区块 448,897 起 · 零回溯</div>
+        <div class="kpi-value" id="kpi-window">90d</div>
+        <div class="kpi-sub" id="kpi-window-sub" data-i18n="kpiWindowSub">到期 2027-02-28 06:51 UTC</div>
       </article>
+    </section>
+
+    <!-- v0.2 Gas Shock, Runtime 1014047 Miner Float & Public Broker Radar Bar -->
+    <section id="gas-radar" class="gas-radar-bar tier-unknown" aria-label="Runtime 1014047 Gas Shock and Miner Float Radar">
+      <div class="gas-cell">
+        <div class="gas-cell-head">
+          <span class="gas-label" data-i18n="gasMultLabel">链上 nextFeeMultiplier</span>
+          <span id="gas-tier-badge" class="badge badge-neutral">--</span>
+        </div>
+        <div id="gas-mult-val" class="gas-value">--</div>
+        <div id="gas-mult-sub" class="gas-sub">TransactionPayment.NextFeeMultiplier</div>
+      </div>
+
+      <div class="gas-cell">
+        <div class="gas-cell-head">
+          <span class="gas-label" data-i18n="gasFloatLabel">1014047 矿工浮存红线</span>
+          <span class="badge badge-amber">1.3058 × mult</span>
+        </div>
+        <div id="gas-float-val" class="gas-value">--</div>
+        <div id="gas-float-sub" class="gas-sub" data-i18n="gasFloatSub">
+          预检 withdraw_fee 防 1010 断流（实扣封顶 0.012 FLOP）
+        </div>
+      </div>
+
+      <div class="gas-cell">
+        <div class="gas-cell-head">
+          <span class="gas-label" data-i18n="gasWindowLabel">Agent 交易窗口 / 预估 Gas</span>
+          <span id="gas-window-badge" class="badge badge-neutral">--</span>
+        </div>
+        <div id="gas-fees-val" class="gas-value">--</div>
+        <div id="gas-fees-sub" class="gas-sub">--</div>
+      </div>
+
+      <div class="gas-cell">
+        <div class="gas-cell-head">
+          <span class="gas-label" data-i18n="brokerLabel">免费公共 Broker 健康</span>
+          <span id="broker-status-badge" class="badge badge-neutral">--</span>
+        </div>
+        <div id="broker-models-val" class="gas-value">broker.testnet.flop.network</div>
+        <div id="broker-sub" class="gas-sub" data-i18n="brokerZeroVoucherNote">
+          免费 Broker 调用得 0 Agent Voucher；keygen 近期见 #2976 (client_address_unknown)
+        </div>
+      </div>
     </section>
 
     <!-- Module 1: Aggregated Miner Health Router -->
@@ -128,7 +172,7 @@
         <div class="panel-title-group">
           <h2 id="router-heading" data-i18n="routerHeading">1. 聚合矿工签名探活路由器（POST /session/info-proof）</h2>
           <p class="panel-desc" data-i18n="routerDesc">
-            统一聚合 TensorMesh / FlopMesh / TrackingPort / Tayadesu / Collectif FLOP / jiweiqi168 等目录，实时挑战验签并标注 D-0403 新手破冰安全门槛（&le;0.9 FLOP）。
+            统一聚合 TensorMesh / FlopMesh / TrackingPort / Tayadesu / Collectif FLOP / jiweiqi168 等目录，实时挑战验签，优先生成 --via offer 命令并高亮稀缺新手破冰节点（&le;1.0 FLOP）。
           </p>
         </div>
         <div id="router-count-badge" class="badge badge-emerald">--</div>
@@ -154,9 +198,15 @@
             <input id="filter-verified-only" type="checkbox" checked />
             <span data-i18n="chipVerified">仅看验签就绪</span>
           </label>
+          <label class="toggle-chip" id="chip-offer">
+            <input id="filter-offer-only" type="checkbox" />
+            <span data-i18n="chipOffer">Active Offer (--via offer)</span>
+            <span id="count-offer" class="chip-count">0</span>
+          </label>
           <label class="toggle-chip" id="chip-starter">
             <input id="filter-starter-only" type="checkbox" />
-            <span data-i18n="chipStarter">仅看新手破冰 (&le;0.9 FLOP)</span>
+            <span data-i18n="chipStarter">Starter-Safe (&le;1.0 FLOP)</span>
+            <span id="count-starter" class="chip-count">0</span>
           </label>
           <label class="toggle-chip" id="chip-settled">
             <input id="filter-settled-only" type="checkbox" />
@@ -167,7 +217,7 @@
         <!-- Direct Session Command Customizer -->
         <div class="cmd-config">
           <div class="cmd-config-group">
-            <strong data-i18n="cmdBuilderTitle">CLI 生成器 (@flop-labs/cli@0.10.5):</strong>
+            <strong data-i18n="cmdBuilderTitle">CLI 生成器 (@flop-labs/cli@0.11.0 · RT 1014047):</strong>
             <label>
               <input id="cmd-starter-mode" type="checkbox" />
               <span data-i18n="cmdNewWallet">新钱包破冰 (--new-wallet)</span>
@@ -177,7 +227,7 @@
               <input id="cmd-max-flop" class="input" type="number" min="0.05" max="100" step="0.05" placeholder="auto" />
             </label>
           </div>
-          <span class="badge badge-amber" data-i18n="d0403Hint">D-0403 零找零：协同结算将全额支付 --max-flop</span>
+          <span class="badge badge-amber" data-i18n="d0403Hint">D-0403 零找零：Active Offer 自动生成 --via offer 并尊重 &le;600s 时长上限</span>
         </div>
 
         <!-- Miners Table -->
@@ -210,7 +260,7 @@
     <section id="crowding" class="panel" aria-labelledby="crowding-heading">
       <div class="panel-header">
         <div class="panel-title-group">
-          <h2 id="crowding-heading" data-i18n="crowdingHeading">2. 网关 8 大模型拥挤度与蓝海算力雷达</h2>
+          <h2 id="crowding-heading" data-i18n="crowdingHeading">2. 网关全网模型拥挤度与蓝海算力雷达</h2>
           <p class="panel-desc" data-i18n="crowdingDesc">
             数据源 gateway.testnet.flop.network/v1/models（支持浏览器直连 CORS *）；实时识别红海内卷模型与 &le;5 台矿工的稀缺蓝海池。
           </p>
@@ -334,8 +384,8 @@
                   <span class="field-hint" id="hint-live-miners">--</span>
                 </label>
                 <div class="range-row">
-                  <input id="calc-active-miners-range" type="range" min="1000" max="10000" step="50" value="3500" />
-                  <input id="calc-active-miners" class="input mono" type="number" min="100" max="50000" step="50" value="3500" />
+                  <input id="calc-active-miners-range" type="range" min="1000" max="15000" step="50" value="6000" />
+                  <input id="calc-active-miners" class="input mono" type="number" min="100" max="50000" step="50" value="6000" />
                 </div>
               </div>
 
@@ -351,8 +401,8 @@
               <div class="field">
                 <label for="calc-scoring-days" data-i18n="lblScoringDays">计分窗口天数</label>
                 <select id="calc-scoring-days" class="select">
-                  <option value="84" selected>84 天 (11/30 区块 448,897 起)</option>
-                  <option value="90">90 天 (满额窗口对照)</option>
+                  <option value="90" selected>90 天 (到期 2027-02-28 06:51 UTC)</option>
+                  <option value="84">84 天 (剩余窗口对照)</option>
                 </select>
               </div>
             </div>
@@ -397,6 +447,10 @@
                   <span data-i18n="mBreakevenFdv">对应回本 $FLOP 价 / Y10 FDV (Base PV)</span>
                   <strong id="out-be-fdv">--</strong>
                 </div>
+              </div>
+
+              <div id="miner-forceack-tip" class="note-callout warn" style="margin-top:0;">
+                <strong>minEscrow + forceAck 矿工防亏提示：</strong>仅提高 minEscrow 挡不住亏本的 force-open 单，必须同步配置 worker <code>forceAck</code> 门限，并在 1014047 下保持钱包活期浮存 &ge; <code>1.3058 × mult</code> FLOP 防止 1010 断流。
               </div>
 
               <div>
@@ -458,11 +512,11 @@
 
               <div class="metric-rows">
                 <div class="metric-row">
-                  <span data-i18n="aDailyGross">日均毛产出 / 84 天累计</span>
+                  <span data-i18n="aDailyGross">日均毛产出 / 90 天累计</span>
                   <strong id="out-agent-gross">--</strong>
                 </div>
                 <div class="metric-row">
-                  <span data-i18n="aBasePv">84 天基准现值 (Base PV = 0.501)</span>
+                  <span data-i18n="aBasePv">90 天基准现值 (Base PV = 0.501)</span>
                   <strong id="out-agent-base-pv">--</strong>
                 </div>
                 <div class="metric-row">
@@ -470,7 +524,7 @@
                   <strong id="out-agent-range-pv">--</strong>
                 </div>
                 <div class="metric-row">
-                  <span data-i18n="aVpsCost">84 天固定成本 / Base 回本 $FLOP 价</span>
+                  <span data-i18n="aVpsCost">90 天固定成本 / Base 回本 $FLOP 价</span>
                   <strong id="out-agent-cost">--</strong>
                 </div>
               </div>
@@ -534,12 +588,14 @@
             </div>
 
             <div class="note-callout danger" data-i18n="miningRedline">
-              矿工 100% 罚没红线：严禁在 Google Colab 或抢占式 Spot 实例上挖矿。官方矿工包要求 Linux + NVIDIA CUDA (&ge;24GB)、持久化 evidence.key / enclave.seed、公网 DNS (TCP 80/443) 与 2 小时审计响应。
+              矿工 100% 罚没红线：严禁在 Google Colab 或抢占式 Spot 实例上挖矿。官方矿工包要求 Linux + NVIDIA CUDA (&ge;16GB 可跑 qwen3-1.7b / &ge;24GB 跑 8B+)、持久化 evidence.key / enclave.seed、公网 DNS (TCP 80/443) 与 2 小时审计响应。
             </div>
           </div>
 
           <div>
-            <h3 style="margin:0 0 8px;font-size:14px;" data-i18n="knownScamsTitle">已知高危非官方 Solana 假 $FLOP 合约</h3>
+            <h3 style="margin:0 0 8px;font-size:14px;" data-i18n="phishingTitle">高危矿工钓鱼警报（第三方派单 / 代理索要私钥）</h3>
+            <div id="phishing-list"></div>
+            <h3 style="margin:12px 0 8px;font-size:14px;" data-i18n="knownScamsTitle">已知高危非官方 Solana 假 $FLOP 合约</h3>
             <div id="scam-list" class="scam-list"></div>
           </div>
         </div>

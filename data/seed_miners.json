@@ -118,6 +118,16 @@
         "label": "Unofficial Pump.fun impersonator $FLOP",
         "severity": "critical"
       }
+    ],
+    "phishing_advisories": [
+      {
+        "id": "miner_order_referral_phishing",
+        "title_zh": "第三方派单 / 代理挖矿钓鱼站索要私钥",
+        "title_en": "Third-party order-referral / proxy phishing sites requesting private keys",
+        "detail_zh": "严禁向任何第三方派单、接单加速或代理网站提交钱包私钥、助记词或 evidence.key（致谢 @mycndota 12 月 2 日实测预警）。",
+        "detail_en": "NEVER submit miner private keys, mnemonics, or evidence.key to any third-party order-referral, routing, or proxy website (flagged by @mycndota on Dec 2).",
+        "severity": "critical"
+      }
     ]
   }
 }

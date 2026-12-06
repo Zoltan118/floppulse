@@ -391,6 +391,107 @@ main {
   font-variant-numeric: tabular-nums;
 }
 
+/* ---------- Gas Shock & Miner Float Radar Bar (v0.2) ---------- */
+.gas-radar-bar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  padding: 14px 18px;
+  margin-bottom: 24px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.gas-radar-bar.tier-low {
+  border-left-color: var(--emerald);
+}
+
+.gas-radar-bar.tier-elevated {
+  border-left-color: var(--amber);
+}
+
+.gas-radar-bar.tier-congested {
+  border-left-color: var(--crimson);
+}
+
+.gas-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.gas-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.gas-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.gas-value {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.gas-sub {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.chip-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 0 5px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--surface-sunken);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.toggle-chip.active .chip-count {
+  background: rgba(11, 122, 92, 0.16);
+  color: var(--emerald);
+}
+
+.phishing-callout {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-bg);
+  border: 1px solid rgba(168, 82, 7, 0.35);
+  color: var(--ink);
+  font-size: 12.5px;
+  margin-bottom: 10px;
+}
+
+.phishing-callout strong {
+  color: var(--crimson);
+  display: block;
+  margin-bottom: 3px;
+}
+
 /* ---------- Section Panels ---------- */
 .panel {
   background: var(--surface);
@@ -1112,6 +1213,9 @@ tbody tr:hover {
   .kpi-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+  .gas-radar-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .calc-grid,
   .verifier-grid {
     grid-template-columns: 1fr;
@@ -1124,6 +1228,9 @@ tbody tr:hover {
   }
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .gas-radar-bar {
+    grid-template-columns: 1fr;
   }
   .crowding-item {
     grid-template-columns: 1fr;
